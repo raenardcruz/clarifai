@@ -564,3 +564,53 @@ func TestFetchFathomAPI_TimeoutFallbackToLightweight(t *testing.T) {
 		t.Errorf("unexpected meeting 2 after fallback: %+v", meetings[1])
 	}
 }
+
+func TestFetchFathomAPIWithOptions_CreatedAfterAndKnownIDsSkip(t *testing.T) {
+	cutoff := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	var seenCreatedAfter string
+	var fallbackCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/meetings":
+			seenCreatedAfter = r.URL.Query().Get("created_after")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"next_cursor": "",
+				"items": []map[string]interface{}{
+					{"recording_id": "known-1", "title": "Already Synced", "created_at": "2026-12-10T10:00:00Z"},
+					{"recording_id": "new-2", "title": "Brand New", "created_at": "2026-12-10T12:00:00Z"},
+				},
+			})
+		case "/recordings/known-1/summary", "/recordings/known-1/transcript":
+			fallbackCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/recordings/new-2/summary":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"summary": "New summary"})
+		case "/recordings/new-2/transcript":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"transcript": []map[string]interface{}{
+					{"speaker_name": "Dana", "text": "Hello new", "timestamp": "00:00:01"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	known := map[string]bool{"known-1": true}
+	meetings, err := fetchFathomAPIWithOptions(context.Background(), srv.URL, "fathom-secret", &cutoff, known)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if seenCreatedAfter != "2026-12-10T00:00:00Z" {
+		t.Errorf("expected created_after=2026-12-10T00:00:00Z, got %q", seenCreatedAfter)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Errorf("expected 0 fallback calls for known-1, got %d", fallbackCalls.Load())
+	}
+	if len(meetings) != 2 || meetings[1].SummaryMD != "New summary" {
+		t.Errorf("unexpected meetings: %+v", meetings)
+	}
+}

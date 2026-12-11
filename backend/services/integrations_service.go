@@ -163,7 +163,8 @@ func syncSingleProvider(ctx context.Context, db *gorm.DB, userID uint, settings 
 			if apiKey == "" {
 				err = fmt.Errorf("Fathom API key is not configured")
 			} else {
-				meetings, err = fetchFathomAPI(ctx, resolveFathomAPIBase(), apiKey)
+				createdAfter, knownIDs := loadFathomSyncState(db, userID)
+				meetings, err = fetchFathomAPIWithOptions(ctx, resolveFathomAPIBase(), apiKey, createdAfter, knownIDs)
 			}
 		}
 		settings.FathomLastSyncAt = &now
@@ -716,6 +717,58 @@ type fathomRecordingTranscriptResponse struct {
 }
 
 func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeeting, error) {
+	return fetchFathomAPIWithOptions(ctx, baseURL, apiKey, nil, nil)
+}
+
+func loadFathomSyncState(db *gorm.DB, userID uint) (*time.Time, map[string]bool) {
+	if db == nil {
+		return nil, nil
+	}
+
+	knownIDs := make(map[string]bool)
+
+	var latestCreatedAt time.Time
+	var recs []struct {
+		ExternalID *string
+		SummaryMD  string
+		CreatedAt  time.Time
+	}
+	if err := db.Model(&models.Recording{}).
+		Select("external_id, summary_md, created_at").
+		Where("user_id = ? AND source = ?", userID, ProviderFathom).
+		Find(&recs).Error; err == nil {
+		for _, r := range recs {
+			if r.CreatedAt.After(latestCreatedAt) {
+				latestCreatedAt = r.CreatedAt
+			}
+			if r.ExternalID != nil {
+				id := strings.TrimSpace(*r.ExternalID)
+				if id != "" && strings.TrimSpace(r.SummaryMD) != "" {
+					knownIDs[id] = true
+				}
+			}
+		}
+	}
+
+	var deleted []models.DeletedImport
+	if err := db.Select("external_id").
+		Where("user_id = ? AND source = ?", userID, ProviderFathom).
+		Find(&deleted).Error; err == nil {
+		for _, d := range deleted {
+			if id := strings.TrimSpace(d.ExternalID); id != "" {
+				knownIDs[id] = true
+			}
+		}
+	}
+
+	if latestCreatedAt.IsZero() {
+		return nil, knownIDs
+	}
+	cutoff := latestCreatedAt.UTC().Add(-24 * time.Hour)
+	return &cutoff, knownIDs
+}
+
+func fetchFathomAPIWithOptions(ctx context.Context, baseURL, apiKey string, createdAfter *time.Time, knownIDs map[string]bool) ([]ImportedMeeting, error) {
 	var allMeetings []ImportedMeeting
 	cursor := ""
 	const maxPages = 5
@@ -724,7 +777,7 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 	for page := 0; page < maxPages; page++ {
 		var respData fathomMeetingsResponse
 		if !lightweight {
-			inlineURL, err := buildFathomMeetingsURL(baseURL, cursor, true)
+			inlineURL, err := buildFathomMeetingsURL(baseURL, cursor, createdAfter, true)
 			if err != nil {
 				return nil, err
 			}
@@ -741,7 +794,7 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 		}
 
 		if lightweight {
-			lightURL, err := buildFathomMeetingsURL(baseURL, cursor, false)
+			lightURL, err := buildFathomMeetingsURL(baseURL, cursor, createdAfter, false)
 			if err != nil {
 				return nil, err
 			}
@@ -780,8 +833,11 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 			}
 			actionItems := item.ActionItems
 
+			// Skip per-recording fallback HTTP requests for already-imported or deleted meetings.
+			skipFallback := knownIDs[recID]
+
 			// Fallback to /recordings/{id}/summary if inline summary was not populated
-			if summaryMD == "" {
+			if summaryMD == "" && !skipFallback {
 				var sumResp fathomRecordingSummaryResponse
 				sumURL := fmt.Sprintf("%s/recordings/%s/summary", baseURL, url.PathEscape(recID))
 				if err := doJSONGet(ctx, sumURL, map[string]string{"X-Api-Key": apiKey}, &sumResp); err == nil {
@@ -803,7 +859,7 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 			}
 
 			turns := item.Transcript
-			if len(turns) == 0 {
+			if len(turns) == 0 && !skipFallback {
 				var trResp fathomRecordingTranscriptResponse
 				trURL := fmt.Sprintf("%s/recordings/%s/transcript", baseURL, url.PathEscape(recID))
 				if err := doJSONGet(ctx, trURL, map[string]string{"X-Api-Key": apiKey}, &trResp); err == nil {
@@ -838,7 +894,7 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 	return allMeetings, nil
 }
 
-func buildFathomMeetingsURL(baseURL, cursor string, includeInline bool) (string, error) {
+func buildFathomMeetingsURL(baseURL, cursor string, createdAfter *time.Time, includeInline bool) (string, error) {
 	u, err := url.Parse(baseURL + "/meetings")
 	if err != nil {
 		return "", err
@@ -847,6 +903,9 @@ func buildFathomMeetingsURL(baseURL, cursor string, includeInline bool) (string,
 	if includeInline {
 		q.Set("include_summary", "true")
 		q.Set("include_transcript", "true")
+	}
+	if createdAfter != nil && !createdAfter.IsZero() {
+		q.Set("created_after", createdAfter.UTC().Format(time.RFC3339))
 	}
 	if cursor != "" {
 		q.Set("cursor", cursor)
