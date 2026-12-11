@@ -402,6 +402,10 @@ func TestFetchViaMCP_StreamableHTTPAndSSE(t *testing.T) {
 
 func TestTestIntegrationConnection(t *testing.T) {
 	fathomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/teams" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Header.Get("X-Api-Key") != "good-key" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return

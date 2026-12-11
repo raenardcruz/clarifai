@@ -320,24 +320,35 @@ func TestIntegrationConnection(ctx context.Context, provider, method, apiKey, en
 
 	switch provider {
 	case ProviderFathom:
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveFathomAPIBase()+"/meetings?limit=1", nil)
-		if err != nil {
-			return IntegrationTestResult{OK: false, Message: err.Error()}
+		testEndpoints := []string{
+			resolveFathomAPIBase() + "/teams",
+			resolveFathomAPIBase() + "/meetings?created_after=" + url.QueryEscape(time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339)),
 		}
-		req.Header.Set("X-Api-Key", apiKey)
-		resp, err := integrationHTTPClient.Do(req)
-		if err != nil {
-			return IntegrationTestResult{OK: false, Message: err.Error()}
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return IntegrationTestResult{OK: false, Message: "Invalid Fathom API key (unauthorized)"}
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		for i, endpoint := range testEndpoints {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				return IntegrationTestResult{OK: false, Message: err.Error()}
+			}
+			req.Header.Set("X-Api-Key", apiKey)
+			resp, err := integrationHTTPClient.Do(req)
+			if err != nil {
+				return IntegrationTestResult{OK: false, Message: err.Error()}
+			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return IntegrationTestResult{OK: false, Message: fmt.Sprintf("Fathom API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+			resp.Body.Close()
+
+			if resp.StatusCode == http.StatusNotFound && i < len(testEndpoints)-1 {
+				continue
+			}
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				return IntegrationTestResult{OK: false, Message: "Invalid Fathom API key (unauthorized)"}
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return IntegrationTestResult{OK: false, Message: fmt.Sprintf("Fathom API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+			}
+			return IntegrationTestResult{OK: true, Message: "Successfully connected to Fathom API"}
 		}
-		return IntegrationTestResult{OK: true, Message: "Successfully connected to Fathom API"}
+		return IntegrationTestResult{OK: false, Message: "Fathom API test endpoint not found"}
 
 	case ProviderFireflies:
 		payload := map[string]interface{}{
