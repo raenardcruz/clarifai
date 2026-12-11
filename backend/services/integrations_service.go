@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -78,8 +80,13 @@ type IntegrationTestResult struct {
 }
 
 var integrationHTTPClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout: 90 * time.Second,
 }
+
+// fathomInlineFetchTimeout bounds how long we wait for Fathom's heavy /meetings
+// response with inline summaries and transcripts before falling back to
+// lightweight /meetings pagination + per-recording fetches.
+var fathomInlineFetchTimeout = 45 * time.Second
 
 func resolveFathomAPIBase() string {
 	if FathomAPIBaseOverride != "" {
@@ -701,23 +708,35 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 	var allMeetings []ImportedMeeting
 	cursor := ""
 	const maxPages = 5
+	lightweight := false
 
 	for page := 0; page < maxPages; page++ {
-		u, err := url.Parse(baseURL + "/meetings")
-		if err != nil {
-			return nil, err
-		}
-		q := u.Query()
-		q.Set("include_summary", "true")
-		q.Set("include_transcript", "true")
-		if cursor != "" {
-			q.Set("cursor", cursor)
-		}
-		u.RawQuery = q.Encode()
-
 		var respData fathomMeetingsResponse
-		if err := doJSONGet(ctx, u.String(), map[string]string{"X-Api-Key": apiKey}, &respData); err != nil {
-			return nil, fmt.Errorf("Fathom API error: %w", err)
+		if !lightweight {
+			inlineURL, err := buildFathomMeetingsURL(baseURL, cursor, true)
+			if err != nil {
+				return nil, err
+			}
+			inlineCtx, cancel := context.WithTimeout(ctx, fathomInlineFetchTimeout)
+			err = doJSONGet(inlineCtx, inlineURL, map[string]string{"X-Api-Key": apiKey}, &respData)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil && isTimeoutError(err) {
+					lightweight = true
+				} else {
+					return nil, fmt.Errorf("Fathom API error: %w", err)
+				}
+			}
+		}
+
+		if lightweight {
+			lightURL, err := buildFathomMeetingsURL(baseURL, cursor, false)
+			if err != nil {
+				return nil, err
+			}
+			if err := doJSONGet(ctx, lightURL, map[string]string{"X-Api-Key": apiKey}, &respData); err != nil {
+				return nil, fmt.Errorf("Fathom API error: %w", err)
+			}
 		}
 
 		for _, item := range respData.Items {
@@ -806,6 +825,34 @@ func fetchFathomAPI(ctx context.Context, baseURL, apiKey string) ([]ImportedMeet
 	}
 
 	return allMeetings, nil
+}
+
+func buildFathomMeetingsURL(baseURL, cursor string, includeInline bool) (string, error) {
+	u, err := url.Parse(baseURL + "/meetings")
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	if includeInline {
+		q.Set("include_summary", "true")
+		q.Set("include_transcript", "true")
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func appendFathomActionItems(summaryMD string, items []fathomActionItem) string {

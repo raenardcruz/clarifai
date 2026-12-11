@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFetchFathomAPI_InlineAndFallbackAndPagination(t *testing.T) {
@@ -467,5 +468,95 @@ func TestMarkImportedMeetingDeletedNoOps(t *testing.T) {
 	}
 	if err := MarkImportedMeetingDeleted(nil, 1, SourceLocal, &id); err != nil {
 		t.Errorf("expected local source to no-op, got %v", err)
+	}
+}
+
+func TestFetchFathomAPI_TimeoutFallbackToLightweight(t *testing.T) {
+	origTimeout := fathomInlineFetchTimeout
+	fathomInlineFetchTimeout = 50 * time.Millisecond
+	defer func() { fathomInlineFetchTimeout = origTimeout }()
+
+	var inlineCalls atomic.Int32
+	var lightCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/meetings":
+			if r.URL.Query().Get("include_summary") == "true" {
+				inlineCalls.Add(1)
+				// Simulate slow inline endpoint exceeding fathomInlineFetchTimeout
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				return
+			}
+			lightCalls.Add(1)
+			cursor := r.URL.Query().Get("cursor")
+			if cursor == "" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"next_cursor": "p2",
+					"items": []map[string]interface{}{
+						{
+							"recording_id": 201,
+							"title":        "Page 1 Meeting",
+							"created_at":   "2026-12-10T10:00:00Z",
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"next_cursor": "",
+				"items": []map[string]interface{}{
+					{
+						"recording_id": 202,
+						"title":        "Page 2 Meeting",
+						"created_at":   "2026-12-10T11:00:00Z",
+					},
+				},
+			})
+		case "/recordings/201/summary":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"summary": "Summary 201"})
+		case "/recordings/201/transcript":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"transcript": []map[string]interface{}{
+					{"speaker_name": "Alice", "text": "Hello 201", "timestamp": "00:00:01"},
+				},
+			})
+		case "/recordings/202/summary":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"summary": "Summary 202"})
+		case "/recordings/202/transcript":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"transcript": []map[string]interface{}{
+					{"speaker_name": "Bob", "text": "Hello 202", "timestamp": "00:00:02"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	meetings, err := fetchFathomAPI(context.Background(), srv.URL, "fathom-secret")
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got error: %v", err)
+	}
+	if len(meetings) != 2 {
+		t.Fatalf("expected 2 meetings, got %d", len(meetings))
+	}
+	if inlineCalls.Load() != 1 {
+		t.Errorf("expected 1 inline attempt before switching to lightweight mode, got %d", inlineCalls.Load())
+	}
+	if lightCalls.Load() != 2 {
+		t.Errorf("expected 2 lightweight /meetings calls, got %d", lightCalls.Load())
+	}
+	if meetings[0].SummaryMD != "Summary 201" || len(meetings[0].Segments) != 1 || meetings[0].Segments[0].Text != "Hello 201" {
+		t.Errorf("unexpected meeting 1 after fallback: %+v", meetings[0])
+	}
+	if meetings[1].SummaryMD != "Summary 202" || len(meetings[1].Segments) != 1 || meetings[1].Segments[0].Text != "Hello 202" {
+		t.Errorf("unexpected meeting 2 after fallback: %+v", meetings[1])
 	}
 }
